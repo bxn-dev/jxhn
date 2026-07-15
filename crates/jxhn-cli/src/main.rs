@@ -200,7 +200,7 @@ async fn run_chat(paths: &Paths, config: &Config) -> Result<()> {
             .map(|(backend, models)| (backend.id(), models.as_slice())),
     );
 
-    let result = jxhn_tui::run(backends, initial_index).await;
+    let result = jxhn_tui::run(backends, initial_index, config.clone(), &paths.config_file()).await;
     if let Some(mut manager) = manager {
         manager.stop().await?;
     }

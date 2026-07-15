@@ -236,7 +236,10 @@ impl Config {
         Ok(config)
     }
     pub fn save(&self, path: &Path) -> Result<(), StorageError> {
-        fs::write(path, toml::to_string_pretty(self).expect("config serializes"))?;
+        fs::write(
+            path,
+            toml::to_string_pretty(self).expect("config serializes"),
+        )?;
         Ok(())
     }
 }

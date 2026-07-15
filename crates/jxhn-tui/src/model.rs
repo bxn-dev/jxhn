@@ -85,6 +85,7 @@ pub struct TokenUsage {
 pub enum SelectorKind {
     Provider,
     Model,
+    Settings,
 }
 
 /// State for an active selector modal.
@@ -92,12 +93,12 @@ pub enum SelectorKind {
 pub struct SelectorState {
     pub kind: SelectorKind,
     pub options: Vec<String>,
+    pub model_options: Vec<ModelOption>,
     pub index: usize,
 }
 
 /// A model selection tied to its originating backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "consumed in Task 4 cross-provider selection")]
 pub struct ModelOption {
     /// Index of the originating backend.
     pub backend_index: usize,
@@ -108,7 +109,6 @@ pub struct ModelOption {
 }
 
 /// Flattens backend model listings into stable, provider-qualified selection options.
-#[allow(dead_code, reason = "consumed in Task 4 cross-provider selection")]
 #[must_use]
 pub fn flatten_model_options(backends: &[(Arc<dyn ChatBackend>, &[String])]) -> Vec<ModelOption> {
     let mut model_counts = HashMap::new();

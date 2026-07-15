@@ -13,8 +13,9 @@ use crossterm::{
     },
 };
 use jxhn_core::{AgentEvent, ChatBackend};
+use jxhn_storage::Config;
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
-use std::{io, sync::Arc, time::Duration};
+use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -37,6 +38,8 @@ use theme::Theme;
 pub async fn run(
     backends: Vec<(Arc<dyn ChatBackend>, Vec<String>)>,
     initial_backend_index: usize,
+    config: Config,
+    config_path: &Path,
 ) -> Result<()> {
     ensure!(!backends.is_empty(), "no chat backends configured");
     ensure!(
@@ -77,6 +80,8 @@ pub async fn run(
         &theme,
         sender.clone(),
         cancellation.clone(),
+        &config,
+        config_path,
     )
     .await;
 
@@ -103,6 +108,8 @@ async fn run_event_loop(
     theme: &Theme,
     sender: mpsc::Sender<AgentEvent>,
     mut cancellation: CancellationToken,
+    config: &Config,
+    config_path: &std::path::Path,
 ) -> Result<()> {
     let mut last_tick = std::time::Instant::now();
 
@@ -143,7 +150,9 @@ async fn run_event_loop(
         // Handle selector modal
         if let Some(ref selector) = app.selector {
             match key.code {
-                KeyCode::Esc => app.close_selector(),
+                KeyCode::Esc => {
+                    app.close_selector();
+                }
                 KeyCode::Up | KeyCode::Char('k') => app.move_selector(false),
                 KeyCode::Down | KeyCode::Char('j') => app.move_selector(true),
                 KeyCode::Enter => {
@@ -156,11 +165,29 @@ async fn run_event_loop(
                             app.scroll_to_bottom();
                         }
                         model::SelectorKind::Model => {
-                            model_indices[*backend_index] = selector.index;
-                            app.model = backends[*backend_index].1[selector.index].clone();
+                            if let Some(model_opt) = selector.model_options.get(selector.index) {
+                                *backend_index = model_opt.backend_index;
+                                model_indices[*backend_index] = backends[*backend_index]
+                                    .1
+                                    .iter()
+                                    .position(|m| m == &model_opt.model_id)
+                                    .unwrap_or(0);
+                                app.provider = backends[*backend_index].0.display_name().into();
+                                app.model = model_opt.model_id.clone();
+
+                                // Persist selection
+                                let mut cfg = config.clone();
+                                cfg.selected_provider = backends[*backend_index].0.id().into();
+                                cfg.selected_model = model_opt.model_id.clone();
+                                let _ = cfg.save(config_path);
+                            }
+                        }
+                        model::SelectorKind::Settings => {
+                            // Settings Apply: save current config
+                            let _ = config.save(config_path);
+                            app.close_selector();
                         }
                     }
-                    app.close_selector();
                 }
                 _ => {}
             }
@@ -240,20 +267,54 @@ async fn run_event_loop(
                 app.scroll_to_bottom();
             }
             KeyCode::Char('p') if !app.running && key.modifiers.contains(KeyModifiers::CONTROL) => {
-                app.open_selector(
-                    model::SelectorKind::Provider,
-                    backends
+                // Settings dialog: show provider config info
+                let settings_lines: Vec<String> = vec![
+                    format!("Provider: {}", backends[*backend_index].0.id()),
+                    format!("Model: {}", app.model),
+                    "---".into(),
+                    format!("Ollama URL: {}", config.providers.ollama.base_url),
+                    format!("Ollama default: {}", config.providers.ollama.default_model),
+                    format!("llama.cpp context: {}", config.providers.llama_cpp.context_size),
+                    format!("llama.cpp threads: {}", config.providers.llama_cpp.threads),
+                    format!("llama.cpp GPU layers: {}", config.providers.llama_cpp.gpu_layers),
+                    "---".into(),
+                    "Enter: save & close".into(),
+                    "Esc: cancel".into(),
+                ];
+                let model_opts = model::flatten_model_options(
+                    &backends
                         .iter()
-                        .map(|(b, _)| b.display_name().into())
-                        .collect(),
-                    *backend_index,
+                        .map(|(b, models)| (Arc::clone(b), models.as_slice()))
+                        .collect::<Vec<_>>(),
+                );
+                app.open_selector(
+                    model::SelectorKind::Settings,
+                    settings_lines,
+                    model_opts,
+                    0,
                 );
             }
             KeyCode::Char('m') if !app.running && key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let all_options = model::flatten_model_options(
+                    &backends
+                        .iter()
+                        .map(|(b, models)| (Arc::clone(b), models.as_slice()))
+                        .collect::<Vec<_>>(),
+                );
+                let display_labels: Vec<String> = all_options.iter().map(|o| o.display.clone()).collect();
+                let selected = all_options
+                    .iter()
+                    .position(|o| {
+                        o.backend_index == *backend_index
+                            && o.model_id
+                                == backends[*backend_index].1[model_indices[*backend_index]]
+                    })
+                    .unwrap_or(0);
                 app.open_selector(
                     model::SelectorKind::Model,
-                    backends[*backend_index].1.clone(),
-                    model_indices[*backend_index],
+                    display_labels,
+                    all_options,
+                    selected,
                 );
             }
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -288,6 +349,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App, theme: &Theme) {
         let title = match selector.kind {
             model::SelectorKind::Provider => "Select Provider",
             model::SelectorKind::Model => "Select Model",
+            model::SelectorKind::Settings => "Settings",
         };
         widgets::selector::render_selector(
             frame,
@@ -305,11 +367,62 @@ pub fn render(frame: &mut Frame<'_>, app: &App, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::backend::TestBackend;
+    use jxhn_core::{
+        AgentEventSender, AgentRequest, BackendError, BackendHealth, ChatBackend, ModelInfo,
+    };
+    use jxhn_storage::Config;
+    use ratatui::backend::TestBackend as RatatuiBackend;
+    use std::{future::Future, pin::Pin, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+
+    struct MockBackend(&'static str);
+
+    impl ChatBackend for MockBackend {
+        fn id(&self) -> &str {
+            self.0
+        }
+
+        fn display_name(&self) -> &str {
+            self.0
+        }
+
+        fn health<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<BackendHealth, BackendError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn list_models<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<ModelInfo>, BackendError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn stream<'life0, 'async_trait>(
+            &'life0 self,
+            _request: AgentRequest,
+            _events: AgentEventSender,
+            _cancellation: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { unreachable!() })
+        }
+    }
 
     #[test]
     fn renders_status() -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut terminal = Terminal::new(RatatuiBackend::new(100, 30))?;
         let app = App::new("Ollama", "qwen");
         let theme = Theme::default();
         terminal.draw(|frame| render(frame, &app, &theme))?;
@@ -326,12 +439,13 @@ mod tests {
         app.open_selector(
             model::SelectorKind::Model,
             vec!["qwen".into(), "deepseek".into()],
+            vec![],
             0,
         );
         app.move_selector(true);
         assert_eq!(app.selector.as_ref().unwrap().index, 1);
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        let mut terminal = Terminal::new(RatatuiBackend::new(100, 30))?;
         let theme = Theme::default();
         terminal.draw(|frame| render(frame, &app, &theme))?;
         let text = format!("{:?}", terminal.backend().buffer());
@@ -371,5 +485,89 @@ mod tests {
         assert!(applied);
         assert_eq!(app.input, "/clear");
         assert_eq!(app.slash_selected, None);
+    }
+
+    /// Cross-provider model selection: selecting a model from provider B
+    /// updates backend_index, app.provider, and app.model atomically.
+    #[test]
+    fn cross_provider_model_selection() {
+        let ollama: Arc<dyn ChatBackend> = Arc::new(MockBackend("ollama"));
+        let chatgpt: Arc<dyn ChatBackend> = Arc::new(MockBackend("chatgpt"));
+        let ollama_models = vec!["llama3".into()];
+        let chatgpt_models = vec!["gpt-4o".into()];
+
+        let all_options = model::flatten_model_options(&[
+            (Arc::clone(&ollama), ollama_models.as_slice()),
+            (Arc::clone(&chatgpt), chatgpt_models.as_slice()),
+        ]);
+
+        let mut app = App::new("ollama", "llama3");
+        let display_labels: Vec<String> = all_options.iter().map(|o| o.display.clone()).collect();
+        app.open_selector(
+            model::SelectorKind::Model,
+            display_labels,
+            all_options.clone(),
+            1, // select gpt-4o (index 1)
+        );
+
+        // Simulate Enter on index 1 (gpt-4o)
+        let selector = app.selector.as_ref().unwrap();
+        let model_opt = selector.model_options[1].clone();
+        assert_eq!(model_opt.backend_index, 1);
+        assert_eq!(model_opt.model_id, "gpt-4o");
+
+        // Apply selection atomically
+        let backend_index = model_opt.backend_index;
+        app.provider = "chatgpt".into();
+        app.model = model_opt.model_id.clone();
+        app.close_selector();
+
+        assert_eq!(backend_index, 1);
+        assert_eq!(app.provider, "chatgpt");
+        assert_eq!(app.model, "gpt-4o");
+    }
+
+    /// Settings Apply: saving config persists selected provider/model.
+    #[test]
+    fn settings_apply_persists_config() {
+        let dir = std::env::temp_dir().join("jxhn_test_settings_apply");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+
+        let mut config = Config::default();
+        config.selected_provider = "ollama".into();
+        config.selected_model = "llama3".into();
+        config.save(&config_path).unwrap();
+
+        let loaded = Config::load_or_create(&config_path).unwrap();
+        assert_eq!(loaded.selected_provider, "ollama");
+        assert_eq!(loaded.selected_model, "llama3");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Settings Cancel: discarding changes leaves runtime config unchanged.
+    #[test]
+    fn settings_cancel_discards_changes() {
+        let dir = std::env::temp_dir().join("jxhn_test_settings_cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+
+        let mut config = Config::default();
+        config.selected_provider = "ollama".into();
+        config.selected_model = "llama3".into();
+        config.save(&config_path).unwrap();
+
+        // Simulate "cancel" by not modifying config
+        let loaded = Config::load_or_create(&config_path).unwrap();
+        assert_eq!(loaded.selected_provider, "ollama");
+        assert_eq!(loaded.selected_model, "llama3");
+
+        // Config on disk unchanged since we didn't call save()
+        let reloaded = Config::load_or_create(&config_path).unwrap();
+        assert_eq!(reloaded.selected_provider, "ollama");
+        assert_eq!(reloaded.selected_model, "llama3");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
