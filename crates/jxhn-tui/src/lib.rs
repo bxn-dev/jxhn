@@ -274,9 +274,15 @@ async fn run_event_loop(
                     "---".into(),
                     format!("Ollama URL: {}", config.providers.ollama.base_url),
                     format!("Ollama default: {}", config.providers.ollama.default_model),
-                    format!("llama.cpp context: {}", config.providers.llama_cpp.context_size),
+                    format!(
+                        "llama.cpp context: {}",
+                        config.providers.llama_cpp.context_size
+                    ),
                     format!("llama.cpp threads: {}", config.providers.llama_cpp.threads),
-                    format!("llama.cpp GPU layers: {}", config.providers.llama_cpp.gpu_layers),
+                    format!(
+                        "llama.cpp GPU layers: {}",
+                        config.providers.llama_cpp.gpu_layers
+                    ),
                     "---".into(),
                     "Enter: save & close".into(),
                     "Esc: cancel".into(),
@@ -287,12 +293,7 @@ async fn run_event_loop(
                         .map(|(b, models)| (Arc::clone(b), models.as_slice()))
                         .collect::<Vec<_>>(),
                 );
-                app.open_selector(
-                    model::SelectorKind::Settings,
-                    settings_lines,
-                    model_opts,
-                    0,
-                );
+                app.open_selector(model::SelectorKind::Settings, settings_lines, model_opts, 0);
             }
             KeyCode::Char('m') if !app.running && key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let all_options = model::flatten_model_options(
@@ -301,7 +302,8 @@ async fn run_event_loop(
                         .map(|(b, models)| (Arc::clone(b), models.as_slice()))
                         .collect::<Vec<_>>(),
                 );
-                let display_labels: Vec<String> = all_options.iter().map(|o| o.display.clone()).collect();
+                let display_labels: Vec<String> =
+                    all_options.iter().map(|o| o.display.clone()).collect();
                 let selected = all_options
                     .iter()
                     .position(|o| {
@@ -534,9 +536,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("config.toml");
 
-        let mut config = Config::default();
-        config.selected_provider = "ollama".into();
-        config.selected_model = "llama3".into();
+        let config = Config { selected_provider: "ollama".into(), selected_model: "llama3".into(), ..Default::default() };
         config.save(&config_path).unwrap();
 
         let loaded = Config::load_or_create(&config_path).unwrap();
@@ -553,9 +553,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("config.toml");
 
-        let mut config = Config::default();
-        config.selected_provider = "ollama".into();
-        config.selected_model = "llama3".into();
+        let config = Config { selected_provider: "ollama".into(), selected_model: "llama3".into(), ..Default::default() };
         config.save(&config_path).unwrap();
 
         // Simulate "cancel" by not modifying config
