@@ -62,10 +62,20 @@ pub async fn run(
     let (sender, mut receiver) = mpsc::channel(128);
     let initial_index = initial_backend_index.min(backends.len() - 1);
     let mut backend_index = initial_index;
+    let model_index = if config.selected_model.is_empty() {
+        0
+    } else {
+        backends[backend_index]
+            .1
+            .iter()
+            .position(|m| m == &config.selected_model)
+            .unwrap_or(0)
+    };
     let mut model_indices: Vec<usize> = vec![0; backends.len()];
+    model_indices[backend_index] = model_index;
     let mut app = App::new(
         backends[backend_index].0.display_name(),
-        &backends[backend_index].1[0],
+        &backends[backend_index].1[model_index],
     );
     let cancellation = CancellationToken::new();
     let theme = Theme::default();
@@ -163,15 +173,16 @@ async fn run_event_loop(
                             app.model =
                                 backends[*backend_index].1[model_indices[*backend_index]].clone();
                             app.scroll_to_bottom();
+                            app.close_selector();
                         }
                         model::SelectorKind::Model => {
                             if let Some(model_opt) = selector.model_options.get(selector.index) {
                                 *backend_index = model_opt.backend_index;
                                 model_indices[*backend_index] = backends[*backend_index]
                                     .1
-                                    .iter()
-                                    .position(|m| m == &model_opt.model_id)
-                                    .unwrap_or(0);
+.iter()
+.position(|m| m == &model_opt.model_id)
+.unwrap_or(0);
                                 app.provider = backends[*backend_index].0.display_name().into();
                                 app.model = model_opt.model_id.clone();
 
@@ -180,6 +191,7 @@ async fn run_event_loop(
                                 cfg.selected_provider = backends[*backend_index].0.id().into();
                                 cfg.selected_model = model_opt.model_id.clone();
                                 let _ = cfg.save(config_path);
+                                app.close_selector();
                             }
                         }
                         model::SelectorKind::Settings => {
