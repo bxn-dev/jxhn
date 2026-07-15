@@ -167,14 +167,6 @@ async fn run_event_loop(
                 KeyCode::Down | KeyCode::Char('j') => app.move_selector(true),
                 KeyCode::Enter => {
                     match selector.kind {
-                        model::SelectorKind::Provider => {
-                            *backend_index = selector.index;
-                            app.provider = backends[*backend_index].0.display_name().into();
-                            app.model =
-                                backends[*backend_index].1[model_indices[*backend_index]].clone();
-                            app.scroll_to_bottom();
-                            app.close_selector();
-                        }
                         model::SelectorKind::Model => {
                             if let Some(model_opt) = selector.model_options.get(selector.index) {
                                 *backend_index = model_opt.backend_index;
@@ -361,7 +353,6 @@ pub fn render(frame: &mut Frame<'_>, app: &App, theme: &Theme) {
     // Selector modal (overlay)
     if let Some(ref selector) = app.selector {
         let title = match selector.kind {
-            model::SelectorKind::Provider => "Select Provider",
             model::SelectorKind::Model => "Select Model",
             model::SelectorKind::Settings => "Settings",
         };

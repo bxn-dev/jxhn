@@ -200,6 +200,16 @@ async fn run_chat(paths: &Paths, config: &Config) -> Result<()> {
             .map(|(backend, models)| (backend.id(), models.as_slice())),
     );
 
+    // Persist fallback if saved selection was invalid
+    let provider_id = backends[initial_index].0.id();
+    let model_id = &backends[initial_index].1[0];
+    if config.selected_provider != provider_id || config.selected_model != *model_id {
+        let mut cfg = config.clone();
+        cfg.selected_provider = provider_id.into();
+        cfg.selected_model = model_id.clone();
+        let _ = cfg.save(&paths.config_file());
+    }
+
     let result = jxhn_tui::run(
         backends,
         initial_index,

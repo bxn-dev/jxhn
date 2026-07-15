@@ -1,0 +1,25 @@
+[package]
+name = "jxhn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jxhn"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+jxhn-auth = { path = "../jxhn-auth" }
+jxhn-core = { path = "../jxhn-core" }
+jxhn-providers = { path = "../jxhn-providers" }
+jxhn-runtime = { path = "../jxhn-runtime" }
+jxhn-storage = { path = "../jxhn-storage" }
+jxhn-tools = { path = "../jxhn-tools" }
+jxhn-tui = { path = "../jxhn-tui" }
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

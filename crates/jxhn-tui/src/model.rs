@@ -83,7 +83,6 @@ pub struct TokenUsage {
 /// Which selector is currently open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectorKind {
-    Provider,
     Model,
     Settings,
 }
