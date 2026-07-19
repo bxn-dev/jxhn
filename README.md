@@ -16,27 +16,24 @@ cargo run --release -p jxhn-cli
 cargo run -p jxhn-cli -- doctor
 ```
 
-## ChatGPT-Login
+## OpenAI
 
-Rig 0.39 führt den Codex-Device-Flow aus und speichert die OAuth-Credentials im jxhn-Konfigurationsverzeichnis:
+Beim Erststart öffnet sich die Provider-Einrichtung. Später: `Ctrl+P`.
+
+**API-Key:** **OpenAI — API key** wählen, API-Basis-URL und Key eingeben. Standard: `https://api.openai.com/v1`. Modelle kommen aus `/models`; bei einem temporären Listenfehler bleibt ein eingebauter GPT-Katalog wählbar.
+
+**ChatGPT Plus/Pro:** Browser-PKCE oder Device-Code wählen. Browser-Login öffnet `auth.openai.com` und empfängt den Callback ausschließlich auf `127.0.0.1:1455`. Device-Login eignet sich für Headless-Systeme. Token-Refresh übernimmt Rig 0.39.
+
+CLI-Kompatibilität:
 
 ```bash
 cargo run -p jxhn-cli -- auth login chatgpt
 cargo run -p jxhn-cli -- auth status
 ```
 
-Danach im TUI `Ctrl+P` drücken, **Codex OAuth** mit `↑`/`↓` wählen und mit `Enter` bestätigen. Abmelden: `jxhn auth logout chatgpt`.
-
 ## Ollama
 
-Config-Pfad anzeigen und `providers.ollama.base_url` bearbeiten:
-
-```bash
-cargo run -p jxhn-cli -- config path
-cargo run -p jxhn-cli -- provider test ollama
-```
-
-Default: `http://127.0.0.1:11434`. Remote-Bearer-Auth ist im Adapter vorhanden, aber noch nicht in TOML/CLI exponiert.
+In der TUI **Ollama — server** wählen, Basis-URL und optionalen API-Key eingeben. Lokal: `http://127.0.0.1:11434` mit leerem Key. Ollama Cloud: `https://ollama.com/api` mit Key. Beide nutzen die native Ollama-API; Bearer-Auth wird nur bei nichtleerem Key gesendet.
 
 ## Lokale GGUF-Modelle / llama.cpp
 
@@ -51,7 +48,7 @@ cargo run -p jxhn-cli -- runtime install llama-cpp --yes
 
 ## Tastatur
 
-`Ctrl+P` Provider-Menü · `Ctrl+M` Modell-Menü · `↑`/`↓` wählen · `Enter` bestätigen · `Esc` schließen/stoppen · `Shift+Enter` Zeilenumbruch · `Ctrl+T` Toolpanel · `Ctrl+C` beenden.
+`Ctrl+P` Provider einrichten · `Ctrl+M` Modell wählen · `↑`/`↓` wählen · `Enter` bestätigen · `Esc` schließen/stoppen · `Shift+Enter` Zeilenumbruch · `Ctrl+T` Toolpanel · `Ctrl+C` beenden.
 
 ## Ein Tool in fünf Minuten hinzufügen
 
@@ -83,9 +80,11 @@ cargo build --workspace --release
 
 ## Troubleshooting
 
-- Ollama offline: `ollama serve`, URL in Config prüfen.
-- Kein Modell: `ollama list`, Modell-ID konfigurieren.
-- ChatGPT auth fehlt: offiziellen Codex-Login verwenden.
+- Ollama offline: `ollama serve`, danach URL über `Ctrl+P` prüfen.
+- Ollama Cloud 401: `https://ollama.com/api` und gültigen API-Key konfigurieren.
+- Kein Modell: Server-Modellliste prüfen; Modell danach mit `Ctrl+M` wählen.
+- ChatGPT auth fehlt: `Ctrl+P` → Browser- oder Device-Login.
+- OpenAI API 401: API-Key und Basis-URL über `Ctrl+P` neu setzen.
 - llama-server fehlt: offiziellen Release lokal installieren oder in `PATH` legen.
 - Terminal beschädigt: `reset` ausführen; der Drop-Guard stellt Raw Mode regulär wieder her.
 

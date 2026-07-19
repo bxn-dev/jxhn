@@ -22,12 +22,22 @@ use tokio_util::sync::CancellationToken;
 mod app;
 mod layout;
 mod model;
+mod provider_setup;
 mod theme;
 mod widgets;
 
 use app::App;
 use layout::AppLayout;
+pub use provider_setup::{ProviderSetup, configure_providers};
 use theme::Theme;
+
+/// Why the chat TUI closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunOutcome {
+    Exit,
+    Configure,
+    NoBackend,
+}
 
 /// Runs the TUI with selectable backends, models, and initial backend selection.
 ///
@@ -40,7 +50,7 @@ pub async fn run(
     initial_backend_index: usize,
     config: Config,
     config_path: &Path,
-) -> Result<()> {
+) -> Result<RunOutcome> {
     ensure!(!backends.is_empty(), "no chat backends configured");
     ensure!(
         backends.iter().all(|(_, models)| !models.is_empty()),
@@ -120,7 +130,7 @@ async fn run_event_loop(
     mut cancellation: CancellationToken,
     config: &Config,
     config_path: &std::path::Path,
-) -> Result<()> {
+) -> Result<RunOutcome> {
     let mut last_tick = std::time::Instant::now();
 
     loop {
@@ -154,7 +164,7 @@ async fn run_event_loop(
         // Ctrl+C to exit
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             cancellation.cancel();
-            break;
+            return Ok(RunOutcome::Exit);
         }
 
         // Handle selector modal
@@ -172,9 +182,9 @@ async fn run_event_loop(
                                 *backend_index = model_opt.backend_index;
                                 model_indices[*backend_index] = backends[*backend_index]
                                     .1
-.iter()
-.position(|m| m == &model_opt.model_id)
-.unwrap_or(0);
+                                    .iter()
+                                    .position(|m| m == &model_opt.model_id)
+                                    .unwrap_or(0);
                                 app.provider = backends[*backend_index].0.display_name().into();
                                 app.model = model_opt.model_id.clone();
 
@@ -271,33 +281,7 @@ async fn run_event_loop(
                 app.scroll_to_bottom();
             }
             KeyCode::Char('p') if !app.running && key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Settings dialog: show provider config info
-                let settings_lines: Vec<String> = vec![
-                    format!("Provider: {}", backends[*backend_index].0.id()),
-                    format!("Model: {}", app.model),
-                    "---".into(),
-                    format!("Ollama URL: {}", config.providers.ollama.base_url),
-                    format!("Ollama default: {}", config.providers.ollama.default_model),
-                    format!(
-                        "llama.cpp context: {}",
-                        config.providers.llama_cpp.context_size
-                    ),
-                    format!("llama.cpp threads: {}", config.providers.llama_cpp.threads),
-                    format!(
-                        "llama.cpp GPU layers: {}",
-                        config.providers.llama_cpp.gpu_layers
-                    ),
-                    "---".into(),
-                    "Enter: save & close".into(),
-                    "Esc: cancel".into(),
-                ];
-                let model_opts = model::flatten_model_options(
-                    &backends
-                        .iter()
-                        .map(|(b, models)| (Arc::clone(b), models.as_slice()))
-                        .collect::<Vec<_>>(),
-                );
-                app.open_selector(model::SelectorKind::Settings, settings_lines, model_opts, 0);
+                return Ok(RunOutcome::Configure);
             }
             KeyCode::Char('m') if !app.running && key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let all_options = model::flatten_model_options(
@@ -333,8 +317,6 @@ async fn run_event_loop(
             _ => {}
         }
     }
-
-    Ok(())
 }
 
 /// Main render function.
@@ -539,7 +521,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("config.toml");
 
-        let config = Config { selected_provider: "ollama".into(), selected_model: "llama3".into(), ..Default::default() };
+        let config = Config {
+            selected_provider: "ollama".into(),
+            selected_model: "llama3".into(),
+            ..Default::default()
+        };
         config.save(&config_path).unwrap();
 
         let loaded = Config::load_or_create(&config_path).unwrap();
@@ -556,7 +542,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("config.toml");
 
-        let config = Config { selected_provider: "ollama".into(), selected_model: "llama3".into(), ..Default::default() };
+        let config = Config {
+            selected_provider: "ollama".into(),
+            selected_model: "llama3".into(),
+            ..Default::default()
+        };
         config.save(&config_path).unwrap();
 
         // Simulate "cancel" by not modifying config

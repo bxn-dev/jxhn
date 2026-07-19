@@ -5,7 +5,7 @@ use jxhn_core::{Message, PermissionMode};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -57,7 +57,7 @@ impl Paths {
 }
 
 fn default_version() -> u32 {
-    1
+    2
 }
 fn default_selected() -> String {
     String::new()
@@ -130,26 +130,76 @@ impl Default for AgentConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProvidersConfig {
     #[serde(default)]
+    pub openai: OpenAiConfig,
+    #[serde(default)]
     pub ollama: OllamaConfig,
     #[serde(default)]
     pub llama_cpp: LlamaConfig,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OpenAiConfig {
+    #[serde(default = "openai_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+fn openai_url() -> String {
+    "https://api.openai.com/v1".into()
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: openai_url(),
+            api_key: String::new(),
+        }
+    }
+}
+
+impl fmt::Debug for OpenAiConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OllamaConfig {
     #[serde(default = "ollama_url")]
     pub base_url: String,
     #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
     pub default_model: String,
 }
+
 fn ollama_url() -> String {
     "http://127.0.0.1:11434".into()
 }
+
 impl Default for OllamaConfig {
     fn default() -> Self {
         Self {
             base_url: ollama_url(),
+            api_key: String::new(),
             default_model: String::new(),
         }
+    }
+}
+
+impl fmt::Debug for OllamaConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OllamaConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("default_model", &self.default_model)
+            .finish()
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -209,7 +259,7 @@ impl Default for PermissionsConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            config_version: 1,
+            config_version: 2,
             ui: UiConfig::default(),
             agent: AgentConfig::default(),
             providers: ProvidersConfig::default(),
@@ -226,21 +276,40 @@ impl Config {
             return Ok(config);
         }
         let config = Self::default();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(
+        write_private(
             path,
             toml::to_string_pretty(&config).expect("config serializes"),
         )?;
         Ok(config)
     }
+
     pub fn save(&self, path: &Path) -> Result<(), StorageError> {
-        fs::write(
+        write_private(
             path,
             toml::to_string_pretty(self).expect("config serializes"),
         )?;
         Ok(())
+    }
+}
+
+fn write_private(path: &Path, contents: String) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let mut file = options.open(path)?;
+        std::io::Write::write_all(&mut file, contents.as_bytes())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::io::Write::write_all(&mut options.open(path)?, contents.as_bytes())
     }
 }
 
@@ -287,7 +356,7 @@ mod tests {
     #[test]
     fn config_defaults_migrate_missing_version() {
         let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.config_version, 1);
+        assert_eq!(config.config_version, 2);
     }
     #[test]
     fn config_without_selection_fields_gets_defaults() {
@@ -306,6 +375,16 @@ mod tests {
         let deserialized: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(deserialized.selected_provider, "ollama");
         assert_eq!(deserialized.selected_model, "llama3");
+    }
+
+    #[test]
+    fn config_debug_redacts_provider_keys() {
+        let mut config = Config::default();
+        config.providers.openai.api_key = "openai-secret".into();
+        config.providers.ollama.api_key = "ollama-secret".into();
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("openai-secret"));
+        assert!(!rendered.contains("ollama-secret"));
     }
     #[test]
     fn database_roundtrip() {

@@ -3,6 +3,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::StreamExt;
 use jxhn_core::{
     AgentEvent, AgentEventSender, AgentRequest, BackendError, BackendHealth, ChatBackend,
@@ -15,9 +16,15 @@ use rig_core::{
     providers::chatgpt,
     streaming::StreamedAssistantContent,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 pub struct OllamaBackend {
@@ -42,6 +49,11 @@ impl OllamaBackend {
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let path = if self.base_url.ends_with("/api") {
+            path.strip_prefix("/api").unwrap_or(path)
+        } else {
+            path
+        };
         let request = self
             .http
             .request(method, format!("{}{path}", self.base_url))
@@ -210,6 +222,11 @@ async fn emit_ollama_line(line: &str, events: &AgentEventSender) -> Result<(), B
 }
 
 const CODEX_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const CODEX_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const CODEX_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
+const CODEX_LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const CURRENT_CODEX_MODELS: [&str; 7] = [
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -220,10 +237,21 @@ const CURRENT_CODEX_MODELS: [&str; 7] = [
     "gpt-5.4-mini",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct ChatGptAuthRecord {
     access_token: Option<String>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    expires_at: Option<i64>,
     account_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    expires_in: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,18 +325,129 @@ impl ChatGptBackend {
         parse_chatgpt_models(&body)
     }
 
-    pub async fn login(&self) -> Result<(), BackendError> {
+    /// Starts the headless device-code login.
+    ///
+    /// # Errors
+    /// Returns an error when OpenAI rejects the login or credentials cannot be saved.
+    pub async fn login_device(&self) -> Result<(), BackendError> {
         self.client
             .authorize()
             .await
             .map_err(|error| BackendError::Rejected(error.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.auth_file, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
-        }
+        secure_auth_file(&self.auth_file)?;
         Ok(())
+    }
+
+    /// Starts pi-compatible browser login with PKCE and a loopback callback.
+    ///
+    /// # Errors
+    /// Returns an error when the callback, token exchange, or credential save fails.
+    pub async fn login_browser(&self) -> Result<(), BackendError> {
+        let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let state = Uuid::new_v4().simple().to_string();
+        let mut url = reqwest::Url::parse(CODEX_AUTHORIZE_URL)
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", CODEX_CLIENT_ID)
+            .append_pair("redirect_uri", CODEX_REDIRECT_URI)
+            .append_pair("scope", "openid profile email offline_access")
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &state)
+            .append_pair("id_token_add_organizations", "true")
+            .append_pair("codex_cli_simplified_flow", "true")
+            .append_pair("originator", "jxhn");
+
+        let listener = TcpListener::bind(("127.0.0.1", 1455))
+            .await
+            .map_err(|error| {
+                BackendError::InvalidConfiguration(format!(
+                    "cannot bind OAuth callback on port 1455: {error}; use device login"
+                ))
+            })?;
+        println!("OpenAI login: {url}");
+        let _ = open_browser(url.as_str());
+        let (mut socket, _) = tokio::time::timeout(CODEX_LOGIN_TIMEOUT, listener.accept())
+            .await
+            .map_err(|_| BackendError::Rejected("OpenAI browser login timed out".into()))?
+            .map_err(|error| BackendError::Unreachable(error.to_string()))?;
+        let mut request = [0_u8; 8192];
+        let count = socket
+            .read(&mut request)
+            .await
+            .map_err(|error| BackendError::Unreachable(error.to_string()))?;
+        let target = std::str::from_utf8(&request[..count])
+            .ok()
+            .and_then(|request| request.lines().next())
+            .and_then(|line| line.split_whitespace().nth(1))
+            .ok_or_else(|| BackendError::Rejected("invalid OAuth callback".into()))?;
+        let callback = reqwest::Url::parse(&format!("http://localhost{target}"))
+            .map_err(|error| BackendError::Rejected(error.to_string()))?;
+        let parameter = |name| {
+            callback
+                .query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        if parameter("state").as_deref() != Some(state.as_str()) {
+            return Err(BackendError::Rejected("OAuth state mismatch".into()));
+        }
+        let code = parameter("code")
+            .ok_or_else(|| BackendError::Rejected("OAuth callback has no code".into()))?;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<h1>OpenAI login complete</h1><p>You can close this window.</p>")
+            .await.map_err(|error| BackendError::Unreachable(error.to_string()))?;
+
+        let body = form_body(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", CODEX_CLIENT_ID),
+            ("code", &code),
+            ("code_verifier", &verifier),
+            ("redirect_uri", CODEX_REDIRECT_URI),
+        ])?;
+        let response = self
+            .http
+            .post(CODEX_TOKEN_URL)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| BackendError::Unreachable(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(normalize_status(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let tokens: OAuthTokenResponse = response
+            .json()
+            .await
+            .map_err(|error| BackendError::Rejected(error.to_string()))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?
+            .as_secs() as i64;
+        let record = ChatGptAuthRecord {
+            access_token: Some(tokens.access_token),
+            refresh_token: tokens.refresh_token,
+            id_token: tokens.id_token,
+            expires_at: tokens.expires_in.map(|seconds| now + seconds),
+            account_id: None,
+        };
+        write_auth_record(&self.auth_file, &record)
+    }
+
+    /// Starts the legacy device-code login.
+    ///
+    /// # Errors
+    /// Returns an error when login fails.
+    pub async fn login(&self) -> Result<(), BackendError> {
+        self.login_device().await
     }
 
     pub fn logout(&self) -> Result<(), BackendError> {
@@ -318,6 +457,65 @@ impl ChatGptBackend {
             Err(error) => Err(BackendError::InvalidConfiguration(error.to_string())),
         }
     }
+}
+
+fn form_body(pairs: &[(&str, &str)]) -> Result<String, BackendError> {
+    let mut url = reqwest::Url::parse("http://localhost")
+        .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+    url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+    Ok(url.query().unwrap_or_default().to_owned())
+}
+
+fn open_browser(url: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(url).spawn();
+    result.is_ok()
+}
+
+fn write_auth_record(
+    path: &std::path::Path,
+    record: &ChatGptAuthRecord,
+) -> Result<(), BackendError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+        file.write_all(&bytes)
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)
+        .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+    secure_auth_file(path)
+}
+
+fn secure_auth_file(path: &std::path::Path) -> Result<(), BackendError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+    }
+    Ok(())
 }
 
 fn model_info(id: &str) -> ModelInfo {
@@ -434,52 +632,49 @@ impl ChatBackend for ChatGptBackend {
     }
 }
 
-/// OpenAI-compatible adapter for a managed loopback llama-server.
+const CURRENT_OPENAI_MODELS: [&str; 4] = ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3", "gpt-4.1"];
+
 #[derive(Clone, Debug)]
-pub struct LlamaCppBackend {
+struct OpenAiCompatible {
     base_url: String,
+    api_key: Option<String>,
     http: Client,
 }
 
-impl LlamaCppBackend {
-    #[must_use]
-    pub fn new(base_url: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+impl OpenAiCompatible {
+    fn new(base_url: impl Into<String>, api_key: Option<String>) -> Result<Self, BackendError> {
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        reqwest::Url::parse(&base_url)
+            .map_err(|error| BackendError::InvalidConfiguration(error.to_string()))?;
+        Ok(Self {
+            base_url,
+            api_key,
             http: Client::new(),
-        }
+        })
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        self.http
+        let request = self
+            .http
             .request(method, format!("{}{path}", self.base_url))
-            .timeout(Duration::from_secs(30))
-    }
-}
-
-#[derive(Deserialize)]
-struct OpenAiModels {
-    data: Vec<OpenAiModel>,
-}
-
-#[derive(Deserialize)]
-struct OpenAiModel {
-    id: String,
-}
-
-#[async_trait]
-impl ChatBackend for LlamaCppBackend {
-    fn id(&self) -> &str {
-        "llama-cpp"
-    }
-
-    fn display_name(&self) -> &str {
-        "llama.cpp"
+            .timeout(Duration::from_secs(30));
+        match &self.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
     }
 
     async fn health(&self) -> Result<BackendHealth, BackendError> {
-        match self.request(reqwest::Method::GET, "/health").send().await {
+        match self.request(reqwest::Method::GET, "/models").send().await {
             Ok(response) if response.status().is_success() => Ok(BackendHealth::Ready),
+            Ok(response)
+                if matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                Ok(BackendHealth::AuthenticationRequired)
+            }
             Ok(response) => Ok(BackendHealth::Unreachable(format!(
                 "HTTP {}",
                 response.status()
@@ -490,7 +685,7 @@ impl ChatBackend for LlamaCppBackend {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
         let response = self
-            .request(reqwest::Method::GET, "/v1/models")
+            .request(reqwest::Method::GET, "/models")
             .send()
             .await
             .map_err(|error| BackendError::Unreachable(error.to_string()))?;
@@ -542,7 +737,7 @@ impl ChatBackend for LlamaCppBackend {
             })
             .collect();
         let response = self
-            .request(reqwest::Method::POST, "/v1/chat/completions")
+            .request(reqwest::Method::POST, "/chat/completions")
             .json(&json!({
                 "model": request.model,
                 "messages": messages,
@@ -585,6 +780,109 @@ impl ChatBackend for LlamaCppBackend {
             .await
             .map_err(|error| BackendError::Stream(error.to_string()))?;
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenAiBackend(OpenAiCompatible);
+
+impl OpenAiBackend {
+    /// Creates an OpenAI API backend.
+    ///
+    /// # Errors
+    /// Returns an error when `base_url` is not a valid URL.
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, BackendError> {
+        Ok(Self(OpenAiCompatible::new(base_url, Some(api_key.into()))?))
+    }
+}
+
+#[async_trait]
+impl ChatBackend for OpenAiBackend {
+    fn id(&self) -> &str {
+        "openai"
+    }
+    fn display_name(&self) -> &str {
+        "OpenAI API"
+    }
+    async fn health(&self) -> Result<BackendHealth, BackendError> {
+        self.0.health().await
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
+        let mut models = self
+            .0
+            .list_models()
+            .await
+            .unwrap_or_else(|_| CURRENT_OPENAI_MODELS.into_iter().map(model_info).collect());
+        models.retain(|model| {
+            model.id.starts_with("gpt-")
+                || model.id.starts_with("o1")
+                || model.id.starts_with("o3")
+                || model.id.starts_with("o4")
+        });
+        models.sort_by(|left, right| right.id.cmp(&left.id));
+        Ok(models)
+    }
+    async fn stream(
+        &self,
+        request: AgentRequest,
+        events: AgentEventSender,
+        cancellation: CancellationToken,
+    ) -> Result<(), BackendError> {
+        self.0.stream(request, events, cancellation).await
+    }
+}
+
+/// OpenAI-compatible adapter for a managed loopback llama-server.
+#[derive(Clone, Debug)]
+pub struct LlamaCppBackend(OpenAiCompatible);
+
+impl LlamaCppBackend {
+    #[must_use]
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self(
+            OpenAiCompatible::new(
+                format!("{}/v1", base_url.into().trim_end_matches('/')),
+                None,
+            )
+            .expect("managed llama.cpp URL is valid"),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenAiModels {
+    data: Vec<OpenAiModel>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModel {
+    id: String,
+}
+
+#[async_trait]
+impl ChatBackend for LlamaCppBackend {
+    fn id(&self) -> &str {
+        "llama-cpp"
+    }
+    fn display_name(&self) -> &str {
+        "llama.cpp"
+    }
+    async fn health(&self) -> Result<BackendHealth, BackendError> {
+        self.0.health().await
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
+        self.0.list_models().await
+    }
+    async fn stream(
+        &self,
+        request: AgentRequest,
+        events: AgentEventSender,
+        cancellation: CancellationToken,
+    ) -> Result<(), BackendError> {
+        self.0.stream(request, events, cancellation).await
     }
 }
 
@@ -676,6 +974,20 @@ mod tests {
             .list_models()
             .await?;
         assert_eq!(models[0].id, "qwen");
+        Ok(())
+    }
+
+    #[test]
+    fn ollama_cloud_base_url_avoids_duplicate_api_segment() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let request = OllamaBackend::new("https://ollama.com/api", Some("secret".into()))?
+            .request(reqwest::Method::GET, "/api/tags")
+            .build()?;
+        assert_eq!(request.url().as_str(), "https://ollama.com/api/tags");
+        assert_eq!(
+            request.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer secret"
+        );
         Ok(())
     }
 

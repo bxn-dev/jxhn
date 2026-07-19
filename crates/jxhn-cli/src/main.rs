@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use jxhn_core::ChatBackend;
-use jxhn_providers::{ChatGptBackend, LlamaCppBackend, OllamaBackend};
+use jxhn_providers::{ChatGptBackend, LlamaCppBackend, OllamaBackend, OpenAiBackend};
 use jxhn_runtime::{LlamaCppManager, ServerConfig};
 use jxhn_storage::{Config, Database, Paths};
 use jxhn_tools::ToolRegistry;
+use jxhn_tui::{ProviderSetup, RunOutcome};
 use std::{fs, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -116,7 +117,62 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run_chat(paths: &Paths, config: &Config) -> Result<()> {
+async fn run_chat(paths: &Paths, initial: &Config) -> Result<()> {
+    let mut config = initial.clone();
+    loop {
+        if config.selected_provider.is_empty() && !configure_provider(paths, &mut config).await? {
+            bail!("provider setup cancelled");
+        }
+        match run_chat_once(paths, &config).await? {
+            RunOutcome::Exit => return Ok(()),
+            RunOutcome::Configure => {
+                configure_provider(paths, &mut config).await?;
+            }
+            RunOutcome::NoBackend => {
+                if !configure_provider(paths, &mut config).await? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn configure_provider(paths: &Paths, config: &mut Config) -> Result<bool> {
+    let setup = jxhn_tui::configure_providers(
+        &config.providers.openai.base_url,
+        &config.providers.ollama.base_url,
+    )?;
+    match setup {
+        ProviderSetup::OpenAiApi { base_url, api_key } => {
+            config.providers.openai.base_url = base_url;
+            config.providers.openai.api_key = api_key;
+            config.selected_provider = "openai".into();
+        }
+        ProviderSetup::ChatGptBrowser => {
+            ChatGptBackend::new(paths.config.join("chatgpt-auth.json"))?
+                .login_browser()
+                .await?;
+            config.selected_provider = "chatgpt".into();
+        }
+        ProviderSetup::ChatGptDevice => {
+            ChatGptBackend::new(paths.config.join("chatgpt-auth.json"))?
+                .login_device()
+                .await?;
+            config.selected_provider = "chatgpt".into();
+        }
+        ProviderSetup::Ollama { base_url, api_key } => {
+            config.providers.ollama.base_url = base_url;
+            config.providers.ollama.api_key = api_key;
+            config.selected_provider = "ollama".into();
+        }
+        ProviderSetup::Cancel => return Ok(false),
+    }
+    config.selected_model.clear();
+    config.save(&paths.config_file())?;
+    Ok(true)
+}
+
+async fn run_chat_once(paths: &Paths, config: &Config) -> Result<RunOutcome> {
     let mut backends: Vec<(Arc<dyn ChatBackend>, Vec<String>)> = Vec::new();
     let registered = fs::read_to_string(paths.data.join("models.txt"))
         .unwrap_or_default()
@@ -154,7 +210,23 @@ async fn run_chat(paths: &Paths, config: &Config) -> Result<()> {
         manager = Some(local);
     }
 
-    let ollama = OllamaBackend::new(&config.providers.ollama.base_url, None)?;
+    if !config.providers.openai.api_key.is_empty() {
+        let openai = OpenAiBackend::new(
+            &config.providers.openai.base_url,
+            &config.providers.openai.api_key,
+        )?;
+        let models = openai
+            .list_models()
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .collect();
+        backends.push((Arc::new(openai), models));
+    }
+
+    let ollama_key = (!config.providers.ollama.api_key.is_empty())
+        .then(|| config.providers.ollama.api_key.clone());
+    let ollama = OllamaBackend::new(&config.providers.ollama.base_url, ollama_key)?;
     let mut ollama_models = ollama
         .list_models()
         .await
@@ -176,22 +248,24 @@ async fn run_chat(paths: &Paths, config: &Config) -> Result<()> {
         backends.push((Arc::new(ollama), ollama_models));
     }
 
-    let chatgpt = ChatGptBackend::new(paths.config.join("chatgpt-auth.json"))?;
-    let chatgpt_models = chatgpt
-        .list_models()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|model| model.id)
-        .collect::<Vec<_>>();
-    if !chatgpt_models.is_empty() {
-        backends.push((Arc::new(chatgpt), chatgpt_models));
+    let chatgpt_auth = paths.config.join("chatgpt-auth.json");
+    if chatgpt_auth.is_file() {
+        let chatgpt = ChatGptBackend::new(chatgpt_auth)?;
+        let models = chatgpt
+            .list_models()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>();
+        if !models.is_empty() {
+            backends.push((Arc::new(chatgpt), models));
+        }
     }
 
     if backends.is_empty() {
-        bail!("no backends available");
+        return Ok(RunOutcome::NoBackend);
     }
-
     let initial_index = selected_backend_index(
         &config.selected_provider,
         &config.selected_model,
@@ -199,15 +273,13 @@ async fn run_chat(paths: &Paths, config: &Config) -> Result<()> {
             .iter()
             .map(|(backend, models)| (backend.id(), models.as_slice())),
     );
-
-    // Persist fallback if saved selection was invalid
     let provider_id = backends[initial_index].0.id();
     let model_id = &backends[initial_index].1[0];
     if config.selected_provider != provider_id || config.selected_model != *model_id {
-        let mut cfg = config.clone();
-        cfg.selected_provider = provider_id.into();
-        cfg.selected_model = model_id.clone();
-        let _ = cfg.save(&paths.config_file());
+        let mut saved = config.clone();
+        saved.selected_provider = provider_id.into();
+        saved.selected_model = model_id.clone();
+        let _ = saved.save(&paths.config_file());
     }
 
     let result = jxhn_tui::run(
@@ -228,13 +300,14 @@ fn selected_backend_index<'a>(
     selected_model: &str,
     mut backends: impl Iterator<Item = (&'a str, &'a [String])>,
 ) -> usize {
-    if selected_provider.is_empty() || selected_model.is_empty() {
+    if selected_provider.is_empty() {
         return 0;
     }
 
     backends
         .position(|(provider, models)| {
-            provider == selected_provider && models.iter().any(|model| model == selected_model)
+            provider == selected_provider
+                && (selected_model.is_empty() || models.iter().any(|model| model == selected_model))
         })
         .unwrap_or(0)
 }
@@ -251,10 +324,28 @@ async fn doctor(paths: &Paths, config: &Config) -> Result<()> {
     );
     println!(
         "Ollama: {:?}",
-        OllamaBackend::new(&config.providers.ollama.base_url, None)?
+        OllamaBackend::new(
+            &config.providers.ollama.base_url,
+            (!config.providers.ollama.api_key.is_empty()).then(|| config
+                .providers
+                .ollama
+                .api_key
+                .clone()),
+        )?
+        .health()
+        .await?
+    );
+    if !config.providers.openai.api_key.is_empty() {
+        println!(
+            "OpenAI API: {:?}",
+            OpenAiBackend::new(
+                &config.providers.openai.base_url,
+                &config.providers.openai.api_key
+            )?
             .health()
             .await?
-    );
+        );
+    }
     println!(
         "ChatGPT auth: {:?}",
         ChatGptBackend::new(paths.config.join("chatgpt-auth.json"))?
@@ -294,7 +385,15 @@ async fn auth(command: AuthCommand, paths: &Paths) -> Result<()> {
 
 async fn provider_test(provider: &str, config: &Config, paths: &Paths) -> Result<()> {
     let backend: Arc<dyn ChatBackend> = match provider {
-        "ollama" => Arc::new(OllamaBackend::new(&config.providers.ollama.base_url, None)?),
+        "openai" => Arc::new(OpenAiBackend::new(
+            &config.providers.openai.base_url,
+            &config.providers.openai.api_key,
+        )?),
+        "ollama" => Arc::new(OllamaBackend::new(
+            &config.providers.ollama.base_url,
+            (!config.providers.ollama.api_key.is_empty())
+                .then(|| config.providers.ollama.api_key.clone()),
+        )?),
         "chatgpt" => Arc::new(ChatGptBackend::new(paths.config.join("chatgpt-auth.json"))?),
         _ => bail!("unsupported provider"),
     };
@@ -477,6 +576,20 @@ mod tests {
                 &config.selected_model,
                 backends.into_iter(),
             ),
+            1
+        );
+    }
+
+    #[test]
+    fn restores_provider_when_model_is_not_selected_yet() {
+        let chatgpt_models = vec!["gpt-5".into()];
+        let ollama_models = vec!["llama3".into()];
+        let backends = [
+            ("chatgpt", chatgpt_models.as_slice()),
+            ("ollama", ollama_models.as_slice()),
+        ];
+        assert_eq!(
+            selected_backend_index("ollama", "", backends.into_iter()),
             1
         );
     }
