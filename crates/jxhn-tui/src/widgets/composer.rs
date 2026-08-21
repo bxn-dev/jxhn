@@ -1,23 +1,35 @@
-//! Composer input widget with Ante-style prompt and slash command preview.
+//! Composer input widget with bordered block, placeholder, and work indicator.
 
 use crate::{app::App, theme::Theme};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 
 /// Render the composer widget directly onto the frame.
 pub fn render_composer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
-    let style = if app.running {
+    let input_style = if app.running {
         theme.dim()
     } else {
         theme.text()
     };
 
     let mut lines = Text::default();
+
+    // Work indicator: first line inside the composer block when streaming.
+    // Spinner animates via `app.frame_tick`; we use modulo on the spinner
+    // character set defined in `app::SPINNER`.
+    if app.running {
+        let spinner = crate::app::spinner_frame(app.frame_tick);
+        let indicator = format!("{spinner} Working...");
+        lines.lines.push(Line::from(vec![Span::styled(
+            indicator,
+            theme.accent().add_modifier(Modifier::BOLD),
+        )]));
+    }
 
     // Slash command preview
     let matches = app.slash_matches();
@@ -28,7 +40,7 @@ pub fn render_composer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) 
                 Style::default()
                     .fg(theme.background)
                     .bg(theme.accent)
-                    .add_modifier(ratatui::style::Modifier::BOLD)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 theme.accent()
             };
@@ -43,27 +55,41 @@ pub fn render_composer(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) 
         lines.lines.push(Line::default());
     }
 
-    // Input line with ">" prompt
+    // Input line. Placeholder when empty + idle; dim text when streaming;
+    // "Waiting for response..." when streaming and input already cleared.
     let prompt = "> ";
-    let input_text = if app.input.is_empty() && !app.running {
-        "|".to_string()
+    let input_text = if app.running {
+        if app.input.is_empty() {
+            "Waiting for response...".to_string()
+        } else {
+            app.input.clone()
+        }
+    } else if app.input.is_empty() {
+        "Enter message...".to_string()
     } else {
         app.input.clone()
+    };
+
+    let placeholder_style = theme.dim();
+    let line_style = if app.input.is_empty() && !app.running {
+        placeholder_style
+    } else {
+        input_style
     };
 
     for line in input_text.lines() {
         lines.lines.push(Line::from(vec![
             Span::styled(prompt, theme.user_prefix()),
-            Span::styled(line, style),
+            Span::styled(line, line_style),
         ]));
     }
 
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme.composer_border());
+
     let paragraph = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(ratatui::widgets::Borders::LEFT)
-                .border_style(theme.composer_border()),
-        )
+        .block(block)
         .wrap(Wrap { trim: false });
 
     frame.render_widget(paragraph, area);

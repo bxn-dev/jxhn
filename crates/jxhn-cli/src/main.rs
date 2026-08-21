@@ -128,6 +128,9 @@ async fn run_chat(paths: &Paths, initial: &Config) -> Result<()> {
             RunOutcome::Configure => {
                 configure_provider(paths, &mut config).await?;
             }
+            RunOutcome::Reload => {
+                config = Config::load_or_create(&paths.config_file())?;
+            }
             RunOutcome::NoBackend => {
                 if !configure_provider(paths, &mut config).await? {
                     return Ok(());
@@ -177,10 +180,24 @@ async fn run_chat_once(paths: &Paths, config: &Config) -> Result<RunOutcome> {
     let registered = fs::read_to_string(paths.data.join("models.txt"))
         .unwrap_or_default()
         .lines()
+        .filter(|line| !line.trim().is_empty())
         .map(PathBuf::from)
-        .find(|path| path.is_file());
+        .filter(|path| path.is_file())
+        .fold(Vec::new(), |mut models, path| {
+            if !models.contains(&path) {
+                models.push(path);
+            }
+            models
+        });
     let mut manager = None;
-    if let Some(model) = registered {
+    if !registered.is_empty() {
+        let model = select_registered_model(
+            &registered,
+            &config.selected_provider,
+            &config.selected_model,
+        )
+        .expect("registered models are not empty")
+        .clone();
         let mut local = LlamaCppManager::new().context("application directories unavailable")?;
         let binary = match LlamaCppManager::discover() {
             Some(binary) => binary,
@@ -205,7 +222,10 @@ async fn run_chat_once(paths: &Paths, config: &Config) -> Result<RunOutcome> {
         let address = local.start(&binary, &server).await?;
         backends.push((
             Arc::new(LlamaCppBackend::new(format!("http://{address}"))),
-            vec![model.display().to_string()],
+            registered
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
         ));
         manager = Some(local);
     }
@@ -217,11 +237,14 @@ async fn run_chat_once(paths: &Paths, config: &Config) -> Result<RunOutcome> {
         )?;
         let models = openai
             .list_models()
-            .await?
+            .await
+            .unwrap_or_default()
             .into_iter()
             .map(|model| model.id)
-            .collect();
-        backends.push((Arc::new(openai), models));
+            .collect::<Vec<_>>();
+        if !models.is_empty() {
+            backends.push((Arc::new(openai), models));
+        }
     }
 
     let ollama_key = (!config.providers.ollama.api_key.is_empty())
@@ -279,7 +302,7 @@ async fn run_chat_once(paths: &Paths, config: &Config) -> Result<RunOutcome> {
         let mut saved = config.clone();
         saved.selected_provider = provider_id.into();
         saved.selected_model = model_id.clone();
-        let _ = saved.save(&paths.config_file());
+        saved.save(&paths.config_file())?;
     }
 
     let result = jxhn_tui::run(
@@ -287,12 +310,26 @@ async fn run_chat_once(paths: &Paths, config: &Config) -> Result<RunOutcome> {
         initial_index,
         config.clone(),
         &paths.config_file(),
+        &paths.database_file(),
     )
     .await;
     if let Some(mut manager) = manager {
         manager.stop().await?;
     }
     result
+}
+
+fn select_registered_model<'a>(
+    models: &'a [PathBuf],
+    selected_provider: &str,
+    selected_model: &str,
+) -> Option<&'a PathBuf> {
+    models
+        .iter()
+        .find(|path| {
+            selected_provider == "llama-cpp" && path.display().to_string() == selected_model
+        })
+        .or_else(|| models.first())
 }
 
 fn selected_backend_index<'a>(
@@ -554,6 +591,20 @@ mod tests {
         .collect::<Vec<_>>();
 
         assert!(backends.is_empty());
+    }
+
+    #[test]
+    fn selects_registered_local_model() {
+        let models = vec![PathBuf::from("first.gguf"), PathBuf::from("second.gguf")];
+
+        assert_eq!(
+            select_registered_model(&models, "llama-cpp", "second.gguf"),
+            Some(&models[1])
+        );
+        assert_eq!(
+            select_registered_model(&models, "ollama", "second.gguf"),
+            Some(&models[0])
+        );
     }
 
     #[test]

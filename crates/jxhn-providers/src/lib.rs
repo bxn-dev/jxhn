@@ -56,8 +56,7 @@ impl OllamaBackend {
         };
         let request = self
             .http
-            .request(method, format!("{}{path}", self.base_url))
-            .timeout(Duration::from_secs(30));
+            .request(method, format!("{}{path}", self.base_url));
         match &self.api_key {
             Some(key) => request.bearer_auth(key),
             None => request,
@@ -83,6 +82,24 @@ fn normalize_status(status: StatusCode, body: &str) -> BackendError {
     }
 }
 
+async fn send_stream_request(
+    request: reqwest::RequestBuilder,
+    events: &AgentEventSender,
+    cancellation: &CancellationToken,
+) -> Result<Option<reqwest::Response>, BackendError> {
+    tokio::select! {
+        () = cancellation.cancelled() => {
+            events.send(AgentEvent::RunCancelled).await.map_err(|error| BackendError::Stream(error.to_string()))?;
+            Ok(None)
+        }
+        response = tokio::time::timeout(Duration::from_secs(30), request.send()) => {
+            let response = response.map_err(|_| BackendError::Timeout)?
+                .map_err(|error| BackendError::Unreachable(error.to_string()))?;
+            Ok(Some(response))
+        }
+    }
+}
+
 #[async_trait]
 impl ChatBackend for OllamaBackend {
     fn id(&self) -> &str {
@@ -93,7 +110,12 @@ impl ChatBackend for OllamaBackend {
     }
 
     async fn health(&self) -> Result<BackendHealth, BackendError> {
-        match self.request(reqwest::Method::GET, "/api/tags").send().await {
+        match self
+            .request(reqwest::Method::GET, "/api/tags")
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+        {
             Ok(response) if response.status().is_success() => Ok(BackendHealth::Ready),
             Ok(response) => Ok(BackendHealth::Unreachable(format!(
                 "HTTP {}",
@@ -106,6 +128,7 @@ impl ChatBackend for OllamaBackend {
     async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
         let response = self
             .request(reqwest::Method::GET, "/api/tags")
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|error| BackendError::Unreachable(error.to_string()))?;
@@ -145,12 +168,12 @@ impl ChatBackend for OllamaBackend {
             "role": match message.role { Role::System => "system", Role::User => "user", Role::Assistant => "assistant", Role::Tool => "tool" },
             "content": message.content,
         })).collect();
-        let response = self
+        let request = self
             .request(reqwest::Method::POST, "/api/chat")
-            .json(&json!({"model": request.model, "messages": messages, "stream": true}))
-            .send()
-            .await
-            .map_err(|error| BackendError::Unreachable(error.to_string()))?;
+            .json(&json!({"model": request.model, "messages": messages, "stream": true}));
+        let Some(response) = send_stream_request(request, &events, &cancellation).await? else {
+            return Ok(());
+        };
         let status = response.status();
         if !status.is_success() {
             return Err(normalize_status(
@@ -275,6 +298,9 @@ pub struct ChatGptBackend {
 
 impl ChatGptBackend {
     pub fn new(auth_file: PathBuf) -> Result<Self, BackendError> {
+        if auth_file.exists() {
+            secure_auth_file(&auth_file)?;
+        }
         let client = chatgpt::Client::builder()
             .oauth()
             .auth_file(&auth_file)
@@ -656,8 +682,7 @@ impl OpenAiCompatible {
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let request = self
             .http
-            .request(method, format!("{}{path}", self.base_url))
-            .timeout(Duration::from_secs(30));
+            .request(method, format!("{}{path}", self.base_url));
         match &self.api_key {
             Some(key) => request.bearer_auth(key),
             None => request,
@@ -665,7 +690,12 @@ impl OpenAiCompatible {
     }
 
     async fn health(&self) -> Result<BackendHealth, BackendError> {
-        match self.request(reqwest::Method::GET, "/models").send().await {
+        match self
+            .request(reqwest::Method::GET, "/models")
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+        {
             Ok(response) if response.status().is_success() => Ok(BackendHealth::Ready),
             Ok(response)
                 if matches!(
@@ -686,6 +716,7 @@ impl OpenAiCompatible {
     async fn list_models(&self) -> Result<Vec<ModelInfo>, BackendError> {
         let response = self
             .request(reqwest::Method::GET, "/models")
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|error| BackendError::Unreachable(error.to_string()))?;
@@ -736,17 +767,17 @@ impl OpenAiCompatible {
                 })
             })
             .collect();
-        let response = self
+        let request = self
             .request(reqwest::Method::POST, "/chat/completions")
             .json(&json!({
                 "model": request.model,
                 "messages": messages,
                 "stream": true,
                 "stream_options": {"include_usage": true},
-            }))
-            .send()
-            .await
-            .map_err(|error| BackendError::Unreachable(error.to_string()))?;
+            }));
+        let Some(response) = send_stream_request(request, &events, &cancellation).await? else {
+            return Ok(());
+        };
         let status = response.status();
         if !status.is_success() {
             return Err(normalize_status(

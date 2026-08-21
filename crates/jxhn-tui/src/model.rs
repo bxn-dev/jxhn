@@ -85,6 +85,122 @@ pub struct TokenUsage {
 pub enum SelectorKind {
     Model,
     Settings,
+    Provider,
+}
+
+/// The modal that exclusively owns keyboard focus.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ActiveModal {
+    /// No modal is open.
+    #[default]
+    None,
+    /// The model or settings selector is open.
+    Selector,
+    /// The configured-provider menu is open.
+    ProviderMenu,
+}
+
+/// Non-secret settings that can be staged in the TUI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SettingsValues {
+    pub show_tool_panel: bool,
+    pub max_turns: u32,
+    pub tool_calls: bool,
+    pub timeout: u64,
+}
+
+/// A selectable settings field rendered as a row in the settings menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsField {
+    ShowToolPanel,
+    MaxTurns,
+    ToolCalls,
+    Timeout,
+    Apply,
+}
+
+impl SettingsField {
+    /// All settings fields in display order.
+    pub const ALL: [SettingsField; 5] = [
+        SettingsField::ShowToolPanel,
+        SettingsField::MaxTurns,
+        SettingsField::ToolCalls,
+        SettingsField::Timeout,
+        SettingsField::Apply,
+    ];
+
+    /// Human-readable label for the field.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShowToolPanel => "Tool panel",
+            Self::MaxTurns => "Max turns",
+            Self::ToolCalls => "Tool calls",
+            Self::Timeout => "Timeout",
+            Self::Apply => "Apply settings",
+        }
+    }
+}
+
+impl SettingsValues {
+    /// Cycle a field through its allowed values.
+    pub fn cycle(&mut self, field: SettingsField) {
+        match field {
+            SettingsField::ShowToolPanel => self.show_tool_panel = !self.show_tool_panel,
+            SettingsField::MaxTurns => {
+                self.max_turns = match self.max_turns {
+                    1 => 5,
+                    5 => 10,
+                    10 => 20,
+                    20 => 50,
+                    _ => 1,
+                };
+            }
+            SettingsField::ToolCalls => self.tool_calls = !self.tool_calls,
+            SettingsField::Timeout => {
+                self.timeout = match self.timeout {
+                    5 => 10,
+                    10 => 30,
+                    30 => 60,
+                    60 => 120,
+                    _ => 5,
+                };
+            }
+            SettingsField::Apply => {}
+        }
+    }
+
+    /// Format a row showing the field label and its current value.
+    #[must_use]
+    pub fn display_row(self, field: SettingsField) -> String {
+        match field {
+            SettingsField::ShowToolPanel => {
+                format!(
+                    "Tool panel: {}",
+                    if self.show_tool_panel { "on" } else { "off" }
+                )
+            }
+            SettingsField::MaxTurns => format!("Max turns: {}", self.max_turns),
+            SettingsField::ToolCalls => format!(
+                "Tool calls: {}",
+                if self.tool_calls {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ),
+            SettingsField::Timeout => format!("Timeout: {}s", self.timeout),
+            SettingsField::Apply => "Apply settings".into(),
+        }
+    }
+}
+
+/// A provider that can be selected without exposing credentials.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderEntry {
+    pub id: String,
+    pub display_name: String,
+    pub configured: bool,
 }
 
 /// State for an active selector modal.
@@ -94,6 +210,8 @@ pub struct SelectorState {
     pub options: Vec<String>,
     pub model_options: Vec<ModelOption>,
     pub index: usize,
+    /// The currently-active option marked with a leading bullet, if any.
+    pub current_index: Option<usize>,
 }
 
 /// A model selection tied to its originating backend.

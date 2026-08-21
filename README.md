@@ -4,7 +4,7 @@ jxhn is a local-first AI agent harness written in Rust. It provides a terminal U
 
 ## Install
 
-Requirements: Rust 1.85+ on Linux, macOS, or Windows.
+Requirements: Rust 1.88+ on Linux, macOS, or Windows.
 
 From a repository checkout:
 
@@ -45,6 +45,6 @@ jxhn model list
 - Automatic provider model discovery
 - Streaming Markdown chat UI
 - Workspace-scoped tools and permission prompts
-- SQLite-backed sessions and configuration
+- Persistent local configuration
 
 More details: [`docs/providers.md`](docs/providers.md) · [`docs/security.md`](docs/security.md)

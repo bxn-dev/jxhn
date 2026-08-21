@@ -272,6 +272,7 @@ impl Default for Config {
 impl Config {
     pub fn load_or_create(path: &Path) -> Result<Self, StorageError> {
         if path.exists() {
+            secure_private_file(path)?;
             let config: Self = toml::from_str(&fs::read_to_string(path)?)?;
             return Ok(config);
         }
@@ -300,22 +301,40 @@ fn write_private(path: &Path, contents: String) -> Result<(), std::io::Error> {
     options.create(true).truncate(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        let mut file = options.open(path)?;
-        std::io::Write::write_all(&mut file, contents.as_bytes())?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(())
     }
-    #[cfg(not(unix))]
+    std::io::Write::write_all(&mut options.open(path)?, contents.as_bytes())?;
+    secure_private_file(path)
+}
+
+fn secure_private_file(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
     {
-        std::io::Write::write_all(&mut options.open(path)?, contents.as_bytes())
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    Ok(())
+}
+
+fn prepare_private_file(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    if path != Path::new(":memory:") {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        secure_private_file(path)?;
+    }
+    Ok(())
 }
 
 pub struct Database(Connection);
 impl Database {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
+        prepare_private_file(path)?;
         let db = Self(Connection::open(path)?);
         db.0.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,body TEXT NOT NULL,FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE);")?;
         Ok(db)
@@ -386,6 +405,40 @@ mod tests {
         assert!(!rendered.contains("openai-secret"));
         assert!(!rendered.contains("ollama-secret"));
     }
+    #[cfg(unix)]
+    #[test]
+    fn loading_existing_config_hardens_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("jxhn-config-{}.toml", Uuid::new_v4()));
+        fs::write(&path, toml::to_string_pretty(&Config::default()).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        Config::load_or_create(&path).unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("jxhn-database-{}.sqlite3", Uuid::new_v4()));
+        let database = Database::open(&path).unwrap();
+        drop(database);
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn database_roundtrip() {
         let db = Database::open(Path::new(":memory:")).unwrap();
@@ -395,6 +448,11 @@ mod tests {
             content: "hi".into(),
         };
         db.add_message(id, &message).unwrap();
-        assert_eq!(db.messages(id).unwrap(), vec![message]);
+        let reply = Message {
+            role: Role::Assistant,
+            content: "hello".into(),
+        };
+        db.add_message(id, &reply).unwrap();
+        assert_eq!(db.messages(id).unwrap(), vec![message, reply]);
     }
 }

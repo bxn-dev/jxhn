@@ -179,6 +179,18 @@ impl Theme {
         Style::default().fg(self.accent)
     }
 
+    /// User card border style.
+    #[must_use]
+    pub fn card_user(&self) -> Style {
+        Style::default().fg(self.user)
+    }
+
+    /// Assistant card border style.
+    #[must_use]
+    pub fn card_assistant(&self) -> Style {
+        Style::default().fg(self.assistant)
+    }
+
     /// Slash command preview style.
     #[must_use]
     pub fn slash_preview(&self) -> Style {
